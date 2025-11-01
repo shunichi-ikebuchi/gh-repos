@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+#
+# gh-repos - GitHub リポジトリ管理拡張
+# ghqと連携してローカルリポジトリとGitHub情報を統合表示・管理
+#
+# Usage:
+#   gh repos list         - ghq リポジトリ + GitHub 情報一覧
+#   gh repos jump         - fzf でリポジトリ選択（cd は手動で）
+#   gh repos sync         - ローカル/リモート同期状態確認
+#   gh repos map          - ~/src/REPOSITORIES.md 連携表示
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# カラー出力
+info() { echo -e "\033[0;34m[INFO]\033[0m $*"; }
+success() { echo -e "\033[0;32m[✓]\033[0m $*"; }
+warn() { echo -e "\033[0;33m[WARN]\033[0m $*"; }
+error() { echo -e "\033[0;31m[ERROR]\033[0m $*"; }
+
+# 依存チェック
+check_dependencies() {
+    local missing=()
+
+    command -v ghq &> /dev/null || missing+=("ghq")
+    command -v jq &> /dev/null || missing+=("jq")
+    command -v gh &> /dev/null || missing+=("gh")
+
+    if [ ${#missing[@]} -gt 0 ]; then
+        error "Missing required commands: ${missing[*]}"
+        echo "Install with: brew install ${missing[*]}"
+        exit 1
+    fi
+}
+
+# サブコマンドのヘルプ
+show_help() {
+    cat <<EOF
+gh repos - GitHub リポジトリ管理拡張
+
+USAGE:
+    gh repos <command> [options]
+
+COMMANDS:
+    list        ghq管理リポジトリとGitHub情報を一覧表示
+    jump        fzfでリポジトリを選択して表示
+    sync        ローカルとリモートの同期状態を確認
+    map         ~/src/REPOSITORIES.mdの情報を表示
+    help        このヘルプを表示
+
+OPTIONS:
+    -h, --help  ヘルプを表示
+
+EXAMPLES:
+    gh repos list
+    gh repos list --org pigeonworks-llc
+    gh repos jump
+    gh repos sync --check-all
+    gh repos map
+EOF
+}
+
+# サブコマンド: list
+cmd_list() {
+    info "Fetching repository information..."
+
+    # ghq listの取得
+    local repos
+    repos=$(ghq list)
+
+    echo ""
+    printf "%-60s %-10s %-10s %-20s\n" "REPOSITORY" "STARS" "FORKS" "UPDATED"
+    printf "%-60s %-10s %-10s %-20s\n" "----------" "-----" "-----" "-------"
+
+    while IFS= read -r repo; do
+        # GitHub リポジトリのみ処理
+        if [[ "$repo" =~ ^github\.com/([^/]+)/([^/]+)$ ]]; then
+            local owner="${BASH_REMATCH[1]}"
+            local name="${BASH_REMATCH[2]}"
+
+            # GitHub APIで情報取得
+            local api_result
+            api_result=$(gh api "repos/$owner/$name" 2>/dev/null || echo "{}")
+
+            local stars=$(echo "$api_result" | jq -r '.stargazers_count // "-"')
+            local forks=$(echo "$api_result" | jq -r '.forks_count // "-"')
+            local updated=$(echo "$api_result" | jq -r '.updated_at // "-"' | cut -d'T' -f1)
+
+            printf "%-60s %-10s %-10s %-20s\n" "$repo" "$stars" "$forks" "$updated"
+        fi
+    done <<< "$repos"
+
+    echo ""
+}
+
+# サブコマンド: jump
+cmd_jump() {
+    # fzf チェック
+    if ! command -v fzf &> /dev/null; then
+        error "fzf is required for jump command"
+        echo "Install with: brew install fzf"
+        exit 1
+    fi
+
+    local repos
+    repos=$(ghq list)
+
+    local selected
+    selected=$(echo "$repos" | fzf --height 40% --reverse --prompt="Select repository: ")
+
+    if [ -n "$selected" ]; then
+        local repo_path
+        repo_path=$(ghq list -p "$selected")
+        echo "$repo_path"
+
+        # cd できないので、パスを表示してユーザーに手動でcdしてもらう
+        info "Copy this command to jump to the repository:"
+        echo ""
+        echo "  cd $repo_path"
+        echo ""
+    fi
+}
+
+# サブコマンド: sync
+cmd_sync() {
+    info "Checking sync status for all repositories..."
+
+    local repos
+    repos=$(ghq list)
+
+    echo ""
+    printf "%-60s %-20s %-30s\n" "REPOSITORY" "STATUS" "MESSAGE"
+    printf "%-60s %-20s %-30s\n" "----------" "------" "-------"
+
+    while IFS= read -r repo; do
+        local repo_path
+        repo_path=$(ghq list -p "$repo")
+
+        if [ -d "$repo_path/.git" ]; then
+            cd "$repo_path" || continue
+
+            # git fetch
+            git fetch --quiet 2>/dev/null || true
+
+            # ローカルとリモートの差分
+            local local_commit
+            local_commit=$(git rev-parse HEAD 2>/dev/null || echo "")
+            local remote_commit
+            remote_commit=$(git rev-parse @{u} 2>/dev/null || echo "")
+
+            if [ -z "$remote_commit" ]; then
+                printf "%-60s %-20s %-30s\n" "$repo" "⚠️  No remote" "-"
+            elif [ "$local_commit" = "$remote_commit" ]; then
+                printf "%-60s %-20s %-30s\n" "$repo" "✅ Synced" "-"
+            else
+                local ahead
+                ahead=$(git rev-list --count @{u}..HEAD 2>/dev/null || echo "0")
+                local behind
+                behind=$(git rev-list --count HEAD..@{u} 2>/dev/null || echo "0")
+
+                local msg=""
+                [ "$ahead" -gt 0 ] && msg+="↑$ahead "
+                [ "$behind" -gt 0 ] && msg+="↓$behind"
+
+                printf "%-60s %-20s %-30s\n" "$repo" "⚠️  Out of sync" "$msg"
+            fi
+        fi
+    done <<< "$repos"
+
+    echo ""
+}
+
+# サブコマンド: map
+cmd_map() {
+    local map_file="$HOME/src/REPOSITORIES.md"
+
+    if [ ! -f "$map_file" ]; then
+        error "Repository map not found: $map_file"
+        echo "Generate it with: ~/bin/update-repo-map.sh"
+        exit 1
+    fi
+
+    info "Repository map: $map_file"
+    echo ""
+
+    # 統計部分を抽出
+    awk '/^## 📊 統計/,/^---/' "$map_file" | head -n -1
+
+    echo ""
+    info "For full details, view: $map_file"
+}
+
+# メイン処理
+main() {
+    check_dependencies
+
+    local subcommand="${1:-help}"
+    shift || true
+
+    case "$subcommand" in
+        list)
+            cmd_list "$@"
+            ;;
+        jump)
+            cmd_jump "$@"
+            ;;
+        sync)
+            cmd_sync "$@"
+            ;;
+        map)
+            cmd_map "$@"
+            ;;
+        help|-h|--help)
+            show_help
+            ;;
+        *)
+            error "Unknown command: $subcommand"
+            echo ""
+            show_help
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"
